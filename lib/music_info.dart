@@ -802,13 +802,6 @@ class _NowPlayingSheetState extends State<_NowPlayingSheet>
 
   @override
   Widget build(BuildContext context) {
-    // useSafeArea:true в showModalBottomSheet закрывает только
-    // top/left/right. Bottom (навбар Android) остаётся открытым —
-    // из-за этого последний элемент контента («Редактировать
-    // текст» / последний трек в очереди) уезжает под системные
-    // кнопки. Оборачиваем в SafeArea(top:false), чтобы добавить
-    // нижний (и боковые) отступ, не дублируя верхний — его уже
-    // дал useSafeArea + drag handle.
     return SafeArea(
       top: false,
       child: Column(
@@ -882,7 +875,6 @@ class _QueueContent extends StatelessWidget {
 
                 return Column(
                   children: [
-                    // === Информационная строка: счётчик + shuffle ===
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
                       child: Row(
@@ -997,9 +989,6 @@ class _LyricsContent extends StatefulWidget {
 }
 
 class _LyricsContentState extends State<_LyricsContent> {
-  /// Свежая копия трека, прочитанная из БД. В PlayerService может
-  /// лежать устаревший «снимок» (например, после редактирования
-  /// lyrics через SongEditPage) — поэтому здесь перечитываем по id.
   Song? _track;
   bool _isLoading = true;
 

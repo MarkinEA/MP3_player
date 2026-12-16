@@ -2,6 +2,7 @@ import 'package:mp3_player/models/song.dart';
 import 'package:mp3_player/models/playlist.dart';
 import 'package:mp3_player/models/artist.dart';
 import 'package:mp3_player/models/album.dart';
+import 'package:mp3_player/models/tag.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 
@@ -24,7 +25,7 @@ class MyDatabase {
 
     return await openDatabase(
       path,
-      version: 7,
+      version: 8,
       onCreate: _createDB,
       onUpgrade: _upgradeDB,
       onConfigure: _onConfigure,
@@ -58,7 +59,8 @@ CREATE TABLE $tableSongs (
   ${SongsFields.year} INTEGER,
   ${SongsFields.lyrics} $stringNullableType,
   ${SongsFields.releaseDate} $stringNullableType,
-  ${SongsFields.albumId} INTEGER
+  ${SongsFields.albumId} INTEGER,
+  ${SongsFields.trackNumber} INTEGER
   )
 ''');
 
@@ -143,11 +145,30 @@ CREATE TABLE $tableAlbumArtists (
   )
 ''');
 
+    // --- tags ---
+    // COLLATE NOCASE прямо в колонке: любые сравнения name = ? и
+    // UNIQUE-индекс работают без ручной нормализации регистра.
+    await db.execute('''
+CREATE TABLE $tableTags (
+  ${TagsFields.id} $idType,
+  ${TagsFields.name} TEXT NOT NULL COLLATE NOCASE,
+  ${TagsFields.color} $stringNullableType,
+  ${TagsFields.createdAt} $stringType
+  )
+''');
+
+    // --- song_tags ---
+    await db.execute('''
+CREATE TABLE $tableSongTags (
+  ${SongTagsFields.id} $idType,
+  ${SongTagsFields.songId} INTEGER NOT NULL,
+  ${SongTagsFields.tagId} INTEGER NOT NULL,
+  FOREIGN KEY (${SongTagsFields.songId}) REFERENCES $tableSongs (${SongsFields.id}) ON DELETE CASCADE,
+  FOREIGN KEY (${SongTagsFields.tagId}) REFERENCES $tableTags (${TagsFields.id}) ON DELETE CASCADE
+  )
+''');
+
     // --- UNIQUE-индексы на junction-таблицы ---
-    // Без них ConflictAlgorithm.ignore в addArtistToSong /
-    // addArtistToAlbum / _link*ToArtist ничего не игнорирует и
-    // позволяет вставлять дубли (один альбом у артиста несколько
-    // раз, что приводило к дубликатам на странице исполнителя).
     await db.execute(
       'CREATE UNIQUE INDEX IF NOT EXISTS ux_album_artists '
       'ON $tableAlbumArtists ('
@@ -157,6 +178,22 @@ CREATE TABLE $tableAlbumArtists (
       'CREATE UNIQUE INDEX IF NOT EXISTS ux_song_artists '
       'ON $tableSongArtists ('
       '${SongArtistsFields.songId}, ${SongArtistsFields.artistId})',
+    );
+
+    // --- Индексы для тегов ---
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS ux_tags_name '
+      'ON $tableTags (${TagsFields.name})',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS ux_song_tags '
+      'ON $tableSongTags ('
+      '${SongTagsFields.songId}, ${SongTagsFields.tagId})',
+    );
+    // Для «все треки с тегом X» — выборка по tagId.
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS ix_song_tags_tag '
+      'ON $tableSongTags (${SongTagsFields.tagId})',
     );
   }
 
@@ -287,9 +324,6 @@ WHERE ${SongsFields.year} IS NOT NULL
 ''');
 
       // === 4. Уникальные авторы → artists ===
-      // DISTINCT author может дать дубликаты при разном регистре
-      // («RHCP» vs «rhcp»). Это известное ограничение миграции;
-      // при необходимости чистятся через UI или dedupeArtists().
       await db.execute('''
 INSERT INTO $tableArtists
   (${ArtistsFields.name}, ${ArtistsFields.createdAt})
@@ -354,16 +388,6 @@ WHERE s.${SongsFields.albumId} IS NOT NULL
 
     if (oldVersion < 7) {
       // === Чистим дубли в junction-таблицах ===
-      // Причина: в v6 на album_artists/song_artists не было
-      // UNIQUE-индекса, и ConflictAlgorithm.ignore в
-      // _linkAlbumToArtist / addArtistToAlbum / addArtistToSong
-      // ничего не игнорировал → каждый вызов create() с тем же
-      // (album, author) добавлял ещё одну строку. На странице
-      // исполнителя один и тот же альбом показывался несколько раз.
-      //
-      // Оставляем строку с минимальным _id для каждой пары
-      // (album_id, artist_id) / (song_id, artist_id).
-
       await db.execute('''
 DELETE FROM $tableAlbumArtists
 WHERE ${AlbumArtistsFields.id} NOT IN (
@@ -373,7 +397,6 @@ WHERE ${AlbumArtistsFields.id} NOT IN (
            ${AlbumArtistsFields.artistId}
 )
 ''');
-
       await db.execute('''
 DELETE FROM $tableSongArtists
 WHERE ${SongArtistsFields.id} NOT IN (
@@ -383,11 +406,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
            ${SongArtistsFields.artistId}
 )
 ''');
-
-      // === Ставим UNIQUE-индексы ===
-      // Теперь INSERT OR IGNORE (ConflictAlgorithm.ignore) в
-      // addArtistToSong / addArtistToAlbum / _link*ToArtist
-      // действительно отсекает дубликаты.
       await db.execute(
         'CREATE UNIQUE INDEX IF NOT EXISTS ux_album_artists '
         'ON $tableAlbumArtists ('
@@ -397,6 +415,50 @@ WHERE ${SongArtistsFields.id} NOT IN (
         'CREATE UNIQUE INDEX IF NOT EXISTS ux_song_artists '
         'ON $tableSongArtists ('
         '${SongArtistsFields.songId}, ${SongArtistsFields.artistId})',
+      );
+    }
+
+    if (oldVersion < 8) {
+      // === 1. Порядок треков в альбоме ===
+      // Одна песня принадлежит ровно одному альбому (songs.albumId —
+      // одиночный FK), поэтому позицию храним прямо в songs без
+      // дополнительной junction-таблицы. Старые треки получат NULL
+      // и будут отсортированы по названию (см. getSongsForAlbum).
+      await db.execute(
+        'ALTER TABLE $tableSongs ADD COLUMN '
+        '${SongsFields.trackNumber} INTEGER',
+      );
+
+      // === 2. Таблицы тегов ===
+      await db.execute('''
+CREATE TABLE $tableTags (
+  ${TagsFields.id} $idType,
+  ${TagsFields.name} TEXT NOT NULL COLLATE NOCASE,
+  ${TagsFields.color} $stringNullableType,
+  ${TagsFields.createdAt} $stringType
+  )
+''');
+      await db.execute('''
+CREATE TABLE $tableSongTags (
+  ${SongTagsFields.id} $idType,
+  ${SongTagsFields.songId} INTEGER NOT NULL,
+  ${SongTagsFields.tagId} INTEGER NOT NULL,
+  FOREIGN KEY (${SongTagsFields.songId}) REFERENCES $tableSongs (${SongsFields.id}) ON DELETE CASCADE,
+  FOREIGN KEY (${SongTagsFields.tagId}) REFERENCES $tableTags (${TagsFields.id}) ON DELETE CASCADE
+  )
+''');
+      await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ux_tags_name '
+        'ON $tableTags (${TagsFields.name})',
+      );
+      await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ux_song_tags '
+        'ON $tableSongTags ('
+        '${SongTagsFields.songId}, ${SongTagsFields.tagId})',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS ix_song_tags_tag '
+        'ON $tableSongTags (${SongTagsFields.tagId})',
       );
     }
   }
@@ -411,8 +473,7 @@ WHERE ${SongArtistsFields.id} NOT IN (
     final created = song.copy(id: id);
 
     // Автоматически связываем трек с артистом и альбомом по текстовым
-    // полям (author/album), если они заданы. Это делает поведение
-    // новых треков консистентным с мигрированными.
+    // полям (author/album), если они заданы.
     if (song.author != null && song.author!.trim().isNotEmpty) {
       final artist = await _ensureArtistExists(song.author!.trim());
       if (artist.id != null) {
@@ -423,9 +484,24 @@ WHERE ${SongArtistsFields.id} NOT IN (
     if (song.album != null && song.album!.trim().isNotEmpty) {
       final album = await _ensureAlbumExists(song.album!.trim());
       if (album.id != null) {
+        // Порядок трека в новом альбоме: если caller не задал явно,
+        // ставим MAX+1 — в конец списка. Пользователь потом переставит
+        // через reorderAlbumSongs.
+        int? trackNum = song.trackNumber;
+        if (trackNum == null) {
+          final r = await db.rawQuery(
+            'SELECT COALESCE(MAX(${SongsFields.trackNumber}), 0) AS m '
+            'FROM $tableSongs WHERE ${SongsFields.albumId} = ?',
+            [album.id],
+          );
+          trackNum = ((r.first['m'] as int?) ?? 0) + 1;
+        }
         await db.update(
           tableSongs,
-          {SongsFields.albumId: album.id},
+          {
+            SongsFields.albumId: album.id,
+            SongsFields.trackNumber: trackNum,
+          },
           where: '${SongsFields.id} = ?',
           whereArgs: [id],
         );
@@ -435,7 +511,7 @@ WHERE ${SongArtistsFields.id} NOT IN (
             await _linkAlbumToArtist(album.id!, artist.id!);
           }
         }
-        return created.copy(albumId: album.id);
+        return created.copy(albumId: album.id, trackNumber: trackNum);
       }
     }
 
@@ -464,11 +540,8 @@ WHERE ${SongArtistsFields.id} NOT IN (
   Future<int> update(Song song) async {
     final db = await instance.database;
 
-    // Без id обновлять нечего.
     if (song.id == null) return 0;
 
-    // Читаем старую строку, чтобы понять, какие текстовые поля
-    // изменились и надо ли пересобрать связи.
     final oldMaps = await db.query(
       tableSongs,
       columns: SongsFields.values,
@@ -487,10 +560,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
     final albumChanged = oldAlbumTitle != newAlbumTitle;
 
     // === Пересчитываем albumId ===
-    // Если альбом изменился или ещё не привязан — ищем/создаём
-    // сущность Album по названию. Плейсхолдер «Неизвестный альбом»
-    // и пустую строку не линкуем (иначе получим один мега-альбом
-    // на все треки без тега).
     int? resolvedAlbumId = song.albumId;
     if (albumChanged || resolvedAlbumId == null) {
       if (newAlbumTitle.isNotEmpty &&
@@ -502,12 +571,33 @@ WHERE ${SongArtistsFields.id} NOT IN (
       }
     }
 
-    // Пишем песню с корректным albumId. copy() с clearAlbumId
-    // нужен, потому что у copy обычное `albumId ?? this.albumId`,
-    // а нам надо уметь сбрасывать в null.
+    // === Пересчитываем trackNumber ===
+    // Если трек переехал в ДРУГОЙ альбом — старая позиция не имеет
+    // смысла. Явно заданный новый номер уважаем; иначе ставим MAX+1
+    // в новом альбоме (либо null, если альбом отвязан).
+    final albumChangedToDifferent = resolvedAlbumId != old.albumId;
+    int? resolvedTrackNumber = song.trackNumber;
+    if (albumChangedToDifferent) {
+      if (resolvedAlbumId != null) {
+        if (resolvedTrackNumber == null) {
+          final r = await db.rawQuery(
+            'SELECT COALESCE(MAX(${SongsFields.trackNumber}), 0) AS m '
+            'FROM $tableSongs '
+            'WHERE ${SongsFields.albumId} = ? AND ${SongsFields.id} != ?',
+            [resolvedAlbumId, song.id],
+          );
+          resolvedTrackNumber = ((r.first['m'] as int?) ?? 0) + 1;
+        }
+      } else {
+        resolvedTrackNumber = null;
+      }
+    }
+
     final toSave = song.copy(
       albumId: resolvedAlbumId,
       clearAlbumId: resolvedAlbumId == null,
+      trackNumber: resolvedTrackNumber,
+      clearTrackNumber: resolvedTrackNumber == null,
     );
 
     final result = await db.update(
@@ -518,9 +608,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
     );
 
     // === Re-link song ↔ artist ===
-    // Удаляем только связь со СТАРЫМ автором — остальные связи
-    // (если трек был привязан к нескольким исполнителям через
-    // AlbumEditPage/руками) сохраняются.
     if (authorChanged) {
       if (oldAuthor.isNotEmpty) {
         final oldArtistRow = await db.query(
@@ -545,10 +632,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
           newAuthor != 'Неизвестный исполнитель') {
         final artist = await _ensureArtistExists(newAuthor);
         if (artist.id != null) {
-          // После миграции v7 на паре (song_id, artist_id) стоит
-          // UNIQUE-индекс, поэтому INSERT OR IGNORE сам отсечёт
-          // дубликат. Явная проверка оставлена как перестраховка
-          // на случай БД до апгрейда.
           final existing = await db.query(
             tableSongArtists,
             where:
@@ -564,16 +647,11 @@ WHERE ${SongArtistsFields.id} NOT IN (
     }
 
     // === Линкуем альбом ↔ автор ===
-    // Даже если только album изменился (а автор был уже задан
-    // раньше), новый альбом должен получить привязку к артисту,
-    // иначе на странице альбома артист не отобразится.
     if (resolvedAlbumId != null &&
         newAuthor.isNotEmpty &&
         newAuthor != 'Неизвестный исполнитель') {
       final artist = await _ensureArtistExists(newAuthor);
       if (artist.id != null) {
-        // См. комментарий выше — UNIQUE-индекс отсекает дубликат,
-        // но проверка не мешает.
         final existing = await db.query(
           tableAlbumArtists,
           where:
@@ -796,11 +874,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
     return result.map((json) => Artist.fromJson(json)).toList();
   }
 
-  /// Поиск артиста по имени (case-insensitive).
-  ///
-  /// Нужен как fallback, когда известен только `song.author`, но
-  /// junction-таблица `song_artists` почему-то пуста (старые треки
-  /// после миграции, треки из file picker, ручные правки).
   Future<List<Artist>> findArtistsByName(String name) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return const [];
@@ -825,7 +898,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
 
   Future<int> deleteArtist(int id) async {
     final db = await instance.database;
-    // song_artists / album_artists удалятся каскадно (FK ON DELETE CASCADE).
     return await db.delete(
       tableArtists,
       where: '${ArtistsFields.id} = ?',
@@ -876,11 +948,14 @@ WHERE ${SongArtistsFields.id} NOT IN (
 
   Future<int> deleteAlbum(int id) async {
     final db = await instance.database;
-    // Отвязываем треки (не удаляем их), затем удаляем альбом.
-    // album_artists удалится каскадно.
+    // Отвязываем треки (не удаляем их). Заодно сбрасываем track_number:
+    // без альбома он не имеет смысла. album_artists удалится каскадно.
     await db.update(
       tableSongs,
-      {SongsFields.albumId: null},
+      {
+        SongsFields.albumId: null,
+        SongsFields.trackNumber: null,
+      },
       where: '${SongsFields.albumId} = ?',
       whereArgs: [id],
     );
@@ -981,7 +1056,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
   // ЗАПРОСЫ ДЛЯ СТРАНИЦЫ АВТОРА
   // ==========================================
 
-  /// Все треки указанного автора/группы.
   Future<List<Song>> getSongsForArtist(int artistId) async {
     final db = await instance.database;
     final result = await db.rawQuery('''
@@ -994,7 +1068,6 @@ WHERE ${SongArtistsFields.id} NOT IN (
     return result.map((json) => Song.fromJson(json)).toList();
   }
 
-  /// Все альбомы указанного автора/группы.
   Future<List<Album>> getAlbumsForArtist(int artistId) async {
     final db = await instance.database;
     final result = await db.rawQuery('''
@@ -1008,19 +1081,23 @@ WHERE ${SongArtistsFields.id} NOT IN (
     return result.map((json) => Album.fromJson(json)).toList();
   }
 
-  /// Все треки альбома (по albumId, не по текстовому полю).
+  /// Все треки альбома.
+  /// Сортировка: нумерованные треки — вперёд по возрастанию номера,
+  /// без номера (старые/из file picker) — в конец, по названию.
   Future<List<Song>> getSongsForAlbum(int albumId) async {
     final db = await instance.database;
     final result = await db.query(
       tableSongs,
       where: '${SongsFields.albumId} = ?',
       whereArgs: [albumId],
-      orderBy: '${SongsFields.title} COLLATE NOCASE ASC',
+      orderBy:
+          '${SongsFields.trackNumber} IS NULL, '
+          '${SongsFields.trackNumber} ASC, '
+          '${SongsFields.title} COLLATE NOCASE ASC',
     );
     return result.map((json) => Song.fromJson(json)).toList();
   }
 
-  /// Быстрый «счётчик» треков и альбомов у автора — для превью на карточке.
   Future<({int songs, int albums})> getArtistStats(int artistId) async {
     final db = await instance.database;
     final songsRes = await db.rawQuery(
@@ -1036,6 +1113,172 @@ WHERE ${SongArtistsFields.id} NOT IN (
     return (
       songs: (songsRes.first['c'] as int?) ?? 0,
       albums: (albumsRes.first['c'] as int?) ?? 0,
+    );
+  }
+
+  // ==========================================
+  // ПОРЯДОК ТРЕКОВ В АЛЬБОМЕ
+  // ==========================================
+
+  /// Полная перенумерация треков альбома по переданному порядку.
+  /// Вызывается после `ReorderableListView.onReorder`.
+  /// В WHERE обязательно albumId — иначе можно переставить чужой трек.
+  Future<void> reorderAlbumSongs(int albumId, List<int> orderedSongIds) async {
+    final db = await instance.database;
+    await db.transaction((txn) async {
+      for (var i = 0; i < orderedSongIds.length; i++) {
+        await txn.update(
+          tableSongs,
+          {SongsFields.trackNumber: i + 1},
+          where:
+              '${SongsFields.id} = ? AND ${SongsFields.albumId} = ?',
+          whereArgs: [orderedSongIds[i], albumId],
+        );
+      }
+    });
+  }
+
+  // ==========================================
+  // ТЕГИ
+  // ==========================================
+
+  Future<Tag> createTag(Tag tag) async {
+    final db = await instance.database;
+    final id = await db.insert(tableTags, tag.toJson());
+    return tag.copy(id: id);
+  }
+
+  /// Возвращает существующий тег (case-insensitive) или создаёт новый.
+  /// Обрезка пробелов — чтобы «rock » и «rock» не плодили дубли.
+  Future<Tag> _ensureTagExists(String name) async {
+    final db = await instance.database;
+    final trimmed = name.trim();
+    final rows = await db.query(
+      tableTags,
+      where: '${TagsFields.name} = ? COLLATE NOCASE',
+      whereArgs: [trimmed],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) return Tag.fromJson(rows.first);
+    return createTag(Tag(name: trimmed, createdAt: DateTime.now()));
+  }
+
+  Future<List<Tag>> readAllTags() async {
+    final db = await instance.database;
+    final result = await db.query(
+      tableTags,
+      orderBy: '${TagsFields.name} COLLATE NOCASE ASC',
+    );
+    return result.map((json) => Tag.fromJson(json)).toList();
+  }
+
+  Future<void> addTagToSong(int songId, int tagId) async {
+    final db = await instance.database;
+    await db.insert(
+      tableSongTags,
+      {
+        SongTagsFields.songId: songId,
+        SongTagsFields.tagId: tagId,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
+  Future<void> removeTagFromSong(int songId, int tagId) async {
+    final db = await instance.database;
+    await db.delete(
+      tableSongTags,
+      where:
+          '${SongTagsFields.songId} = ? AND ${SongTagsFields.tagId} = ?',
+      whereArgs: [songId, tagId],
+    );
+  }
+
+  /// Полная замена набора тегов у трека (удобно для редактора).
+  Future<void> setTagsForSong(int songId, Set<int> tagIds) async {
+    final db = await instance.database;
+    await db.transaction((txn) async {
+      await txn.delete(
+        tableSongTags,
+        where: '${SongTagsFields.songId} = ?',
+        whereArgs: [songId],
+      );
+      for (final tagId in tagIds) {
+        await txn.insert(
+          tableSongTags,
+          {
+            SongTagsFields.songId: songId,
+            SongTagsFields.tagId: tagId,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+    });
+  }
+
+  Future<List<Tag>> getTagsForSong(int songId) async {
+    final db = await instance.database;
+    final result = await db.rawQuery('''
+      SELECT t.* FROM $tableTags t
+      INNER JOIN $tableSongTags st
+        ON st.${SongTagsFields.tagId} = t.${TagsFields.id}
+      WHERE st.${SongTagsFields.songId} = ?
+      ORDER BY t.${TagsFields.name} COLLATE NOCASE ASC
+    ''', [songId]);
+    return result.map((json) => Tag.fromJson(json)).toList();
+  }
+
+  /// Батч-загрузка тегов для списка песен — чтобы не делать N+1
+  /// при отрисовке списка (фильтр, поиск, главная).
+  Future<Map<int, List<Tag>>> getTagsForSongs(List<int> songIds) async {
+    if (songIds.isEmpty) return {};
+    final db = await instance.database;
+    final placeholders = List.filled(songIds.length, '?').join(',');
+    final rows = await db.rawQuery('''
+      SELECT st.${SongTagsFields.songId} AS song_id, t.*
+      FROM $tableSongTags st
+      INNER JOIN $tableTags t
+        ON t.${TagsFields.id} = st.${SongTagsFields.tagId}
+      WHERE st.${SongTagsFields.songId} IN ($placeholders)
+      ORDER BY t.${TagsFields.name} COLLATE NOCASE ASC
+    ''', songIds);
+    final result = <int, List<Tag>>{};
+    for (final r in rows) {
+      final sid = r['song_id'] as int;
+      (result[sid] ??= []).add(Tag.fromJson(r));
+    }
+    return result;
+  }
+
+  Future<List<Song>> getSongsForTag(int tagId) async {
+    final db = await instance.database;
+    final result = await db.rawQuery('''
+      SELECT s.* FROM $tableSongs s
+      INNER JOIN $tableSongTags st
+        ON st.${SongTagsFields.songId} = s.${SongsFields.id}
+      WHERE st.${SongTagsFields.tagId} = ?
+      ORDER BY s.${SongsFields.title} COLLATE NOCASE ASC
+    ''', [tagId]);
+    return result.map((json) => Song.fromJson(json)).toList();
+  }
+
+  Future<int> getSongCountForTag(int tagId) async {
+    final db = await instance.database;
+    final r = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM $tableSongTags '
+      'WHERE ${SongTagsFields.tagId} = ?',
+      [tagId],
+    );
+    return (r.first['c'] as int?) ?? 0;
+  }
+
+  /// Удаляет тег. Связи song_tags удалятся каскадно (FK ON DELETE CASCADE).
+  Future<int> deleteTag(int id) async {
+    final db = await instance.database;
+    return await db.delete(
+      tableTags,
+      where: '${TagsFields.id} = ?',
+      whereArgs: [id],
     );
   }
 

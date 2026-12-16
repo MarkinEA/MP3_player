@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:mp3_player/models/song.dart';
+import 'package:mp3_player/models/tag.dart';
 import 'database.dart';
 import 'widgets/song_artwork.dart';
 
@@ -23,6 +24,7 @@ class _SongEditPageState extends State<SongEditPage> {
   late final TextEditingController _releaseDateController;
   late final TextEditingController _descriptionController;
   late final TextEditingController _lyricsController;
+  final TextEditingController _tagController = TextEditingController();
 
   /// Дата релиза. null = неизвестна. Заменяет deprecated year.
   DateTime? _releaseDate;
@@ -30,6 +32,11 @@ class _SongEditPageState extends State<SongEditPage> {
   String? _artworkPath;
 
   bool _isSaving = false;
+
+  // === Теги ===
+  List<Tag> _allTags = const [];
+  List<Tag> _songTags = const [];
+  bool _tagsLoading = true;
 
   @override
   void initState() {
@@ -42,15 +49,14 @@ class _SongEditPageState extends State<SongEditPage> {
         TextEditingController(text: s.discription ?? '');
     _lyricsController = TextEditingController(text: s.lyrics ?? '');
 
-    // Инициализация даты: сначала новое поле, затем — для старых
-    // записей — legacy year (миграция v6 его уже скопировала в
-    // releaseDate, но fallback оставляем на случай ручных правок).
     _releaseDate = s.releaseDate ??
         (s.year != null ? DateTime(s.year!, 1, 1) : null);
     _releaseDateController =
         TextEditingController(text: _formatDate(_releaseDate));
 
     _artworkPath = s.artworkPath;
+
+    _loadTags();
   }
 
   @override
@@ -61,6 +67,7 @@ class _SongEditPageState extends State<SongEditPage> {
     _releaseDateController.dispose();
     _descriptionController.dispose();
     _lyricsController.dispose();
+    _tagController.dispose();
     super.dispose();
   }
 
@@ -69,6 +76,111 @@ class _SongEditPageState extends State<SongEditPage> {
     final dd = d.day.toString().padLeft(2, '0');
     final mm = d.month.toString().padLeft(2, '0');
     return '$dd.$mm.${d.year}';
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  // ============================================================
+  // ТЕГИ
+  // ============================================================
+
+  Future<void> _loadTags() async {
+    final songId = widget.song.id;
+    if (songId == null) {
+      if (mounted) setState(() => _tagsLoading = false);
+      return;
+    }
+    try {
+      final all = await MyDatabase.instance.readAllTags();
+      final mine = await MyDatabase.instance.getTagsForSong(songId);
+      if (!mounted) return;
+      setState(() {
+        _allTags = all;
+        _songTags = mine;
+        _tagsLoading = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _tagsLoading = false);
+      }
+    }
+  }
+
+  Future<void> _addTagByName(String rawName) async {
+    final name = rawName.trim();
+    final songId = widget.song.id;
+    if (name.isEmpty || songId == null) return;
+
+    // Ищем существующий тег (case-insensitive, как в БД через COLLATE NOCASE).
+    Tag? existing;
+    for (final t in _allTags) {
+      if (t.name.toLowerCase() == name.toLowerCase()) {
+        existing = t;
+        break;
+      }
+    }
+
+    if (existing == null) {
+      try {
+        existing = await MyDatabase.instance.createTag(Tag(
+          name: name,
+          createdAt: DateTime.now(),
+        ));
+      } catch (e) {
+        // Возможно, гонка: тег уже создан в параллель.
+        try {
+          final all = await MyDatabase.instance.readAllTags();
+          for (final t in all) {
+            if (t.name.toLowerCase() == name.toLowerCase()) {
+              existing = t;
+              break;
+            }
+          }
+        } catch (_) {}
+        if (existing == null) {
+          _snack('Не удалось создать тег: $e');
+          return;
+        }
+      }
+    }
+
+    try {
+      await MyDatabase.instance.addTagToSong(songId, existing!.id!);
+      _tagController.clear();
+      await _loadTags();
+    } catch (e) {
+      _snack('Не удалось добавить тег: $e');
+    }
+  }
+
+  Future<void> _removeTag(Tag tag) async {
+    final songId = widget.song.id;
+    if (tag.id == null || songId == null) return;
+    try {
+      await MyDatabase.instance.removeTagFromSong(songId, tag.id!);
+      await _loadTags();
+    } catch (e) {
+      _snack('Не удалось убрать тег: $e');
+    }
+  }
+
+  Future<void> _toggleExistingTag(Tag tag) async {
+    final songId = widget.song.id;
+    if (tag.id == null || songId == null) return;
+    final already = _songTags.any((t) => t.id == tag.id);
+    if (already) {
+      await _removeTag(tag);
+    } else {
+      try {
+        await MyDatabase.instance.addTagToSong(songId, tag.id!);
+        await _loadTags();
+      } catch (e) {
+        _snack('Не удалось добавить тег: $e');
+      }
+    }
   }
 
   // ============================================================
@@ -198,7 +310,6 @@ class _SongEditPageState extends State<SongEditPage> {
   Future<void> _pickReleaseDate() async {
     final now = DateTime.now();
     final base = _releaseDate ?? DateTime(now.year);
-    // showDatePicker падает, если initialDate > lastDate — клампим.
     final initial = base.isAfter(now) ? now : base;
 
     final picked = await showDatePicker(
@@ -245,10 +356,9 @@ class _SongEditPageState extends State<SongEditPage> {
     setState(() => _isSaving = true);
 
     try {
-      // ВАЖНО: сохраняем albumId и lyrics — иначе update() (который
-      // передаёт весь toJson()) сотрёт эти поля. year синхронизируем
-      // с releaseDate для обратной совместимости со старым кодом,
-      // который ещё читает song.year.
+      // ВАЖНО: сохраняем albumId, lyrics, trackNumber — иначе update()
+      // (который передаёт весь toJson()) сотрёт эти поля. year
+      // синхронизируем с releaseDate для обратной совместимости.
       final updated = Song(
         id: widget.song.id,
         path: widget.song.path,
@@ -262,6 +372,7 @@ class _SongEditPageState extends State<SongEditPage> {
         lyrics: lyrics.isEmpty ? null : lyrics,
         releaseDate: _releaseDate,
         albumId: widget.song.albumId,
+        trackNumber: widget.song.trackNumber,
       );
 
       await MyDatabase.instance.update(updated);
@@ -309,9 +420,14 @@ class _SongEditPageState extends State<SongEditPage> {
           ),
         ],
       ),
+      // bottom: true — добавляет нижний системный инсет (навбар/жест-бар
+      // Android), чтобы последний блок (путь к файлу) не уезжал под
+      // системные кнопки. При открытой клавиатуре MediaQuery.padding.bottom
+      // = 0 (его «съедает» клавиатура), а Scaffold сам уменьшает body,
+      // поэтому двойного отступа не будет.
       body: SafeArea(
         top: false,
-        bottom: false,
+        bottom: true,
         child: LayoutBuilder(
           builder: (context, constraints) {
             return SingleChildScrollView(
@@ -466,6 +582,11 @@ class _SongEditPageState extends State<SongEditPage> {
                               alignLabelWithHint: true,
                             ),
                           ),
+
+                          const SizedBox(height: 20),
+
+                          // === Теги ===
+                          _buildTagsSection(colorScheme, textTheme),
                         ],
                       ),
                     ),
@@ -502,6 +623,108 @@ class _SongEditPageState extends State<SongEditPage> {
           },
         ),
       ),
+    );
+  }
+
+  Widget _buildTagsSection(
+    ColorScheme colorScheme,
+    TextTheme textTheme,
+  ) {
+    // У нового трека (без id) теги привязать не к чему — не показываем.
+    if (widget.song.id == null) {
+      return const SizedBox.shrink();
+    }
+
+    if (_tagsLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+
+    final selectedIds =
+        _songTags.map((t) => t.id).whereType<int>().toSet();
+    final available = _allTags
+        .where((t) => t.id != null && !selectedIds.contains(t.id))
+        .toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Теги',
+          style: textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+
+        if (_songTags.isEmpty)
+          Text(
+            'Тегов пока нет',
+            style: textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: _songTags
+                .map(
+                  (tag) => InputChip(
+                    label: Text(tag.name),
+                    onDeleted: () => _removeTag(tag),
+                    deleteIcon: const Icon(Icons.close, size: 16),
+                  ),
+                )
+                .toList(),
+          ),
+
+        const SizedBox(height: 12),
+
+        TextField(
+          controller: _tagController,
+          decoration: const InputDecoration(
+            labelText: 'Добавить тег',
+            hintText: 'Например: rock',
+            prefixIcon: Icon(Icons.label_outline),
+            border: OutlineInputBorder(),
+          ),
+          textInputAction: TextInputAction.done,
+          onSubmitted: _addTagByName,
+        ),
+
+        if (available.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            'Существующие теги',
+            style: textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: available
+                .map(
+                  (tag) => ActionChip(
+                    label: Text(tag.name),
+                    avatar: const Icon(Icons.add, size: 16),
+                    onPressed: () => _toggleExistingTag(tag),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ],
     );
   }
 }

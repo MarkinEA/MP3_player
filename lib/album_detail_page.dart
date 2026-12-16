@@ -14,8 +14,9 @@ import 'widgets/song_tile.dart';
 
 /// Карточка альбома: шапка + список треков + «Слушать» / «Перемешать».
 ///
-/// Состав альбома здесь **не редактируется** (это делает SongEditPage
-/// у конкретного трека) — по семантике «альбом = метаданные треков».
+/// Порядок треков хранится в `songs.track_number` (см. getSongsForAlbum).
+/// Долгое нажатие на трек запускает перетаскивание; после отпускания
+/// порядок сохраняется в БД через `reorderAlbumSongs(albumId, orderedIds)`.
 class AlbumDetailPage extends StatefulWidget {
   final Album album;
   final PlayerService playerService;
@@ -121,6 +122,47 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
       ),
     );
     if (changed == true) await _loadData();
+  }
+
+  /// Обработка перетаскивания.
+  ///
+  /// `newIndex` из ReorderableListView/List — в координатах ДО удаления,
+  /// поэтому при движении вниз вычитаем 1. После локальной перестановки
+  /// перенумеровываем треки 1..N в БД (одной транзакцией).
+  Future<void> _onReorder(int oldIndex, int newIndex) async {
+    if (newIndex > oldIndex) newIndex -= 1;
+    if (oldIndex == newIndex) return;
+
+    setState(() {
+      final moved = _songs.removeAt(oldIndex);
+      _songs.insert(newIndex, moved);
+    });
+
+    final albumId = _album.id;
+    if (albumId == null) return;
+
+    final orderedIds = _songs
+        .map((s) => s.id)
+        .whereType<int>()
+        .toList(growable: false);
+
+    // Если у какого-то трека нет id (не должно случаться, но на всякий
+    // случай) — откатываемся на серверный порядок и не пишем битые id.
+    if (orderedIds.length != _songs.length) {
+      await _loadData();
+      return;
+    }
+
+    try {
+      await MyDatabase.instance.reorderAlbumSongs(albumId, orderedIds);
+    } catch (e) {
+      // Откатываемся к состоянию из БД, чтобы UI не разошёлся с данными.
+      await _loadData();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Не удалось сохранить порядок: $e')),
+      );
+    }
   }
 
   /// Переход к исполнителю альбома (из шапки).
@@ -330,56 +372,39 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
                           ),
                         )
                       else
-                        ValueListenableBuilder<int>(
-                          valueListenable:
-                              widget.playerService.currentTrackRevision,
-                          builder: (context, _, __) {
-                            return StreamBuilder<bool>(
-                              stream:
-                                  widget.playerService.playingStream,
-                              initialData:
-                                  widget.playerService.isPlaying,
-                              builder: (context, snapshot) {
-                                final isPlaying =
-                                    snapshot.data ?? false;
-                                return SliverList(
-                                  delegate:
-                                      SliverChildBuilderDelegate(
-                                    (context, index) {
-                                      final song = _songs[index];
-                                      final isCurrent = widget
-                                              .playerService
-                                              .currentTrack
-                                              ?.id ==
-                                          song.id;
-                                      return SongTile(
-                                        song: song,
-                                        isCurrent: isCurrent,
-                                        isPlaying:
-                                            isCurrent && isPlaying,
-                                        subtitle: song.author ??
-                                            'Неизвестный исполнитель',
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                          horizontal: 16,
-                                          vertical: 4,
-                                        ),
-                                        onTap: () {
-                                          if (isCurrent) {
-                                            widget.playerService
-                                                .playPause();
-                                          } else {
-                                            _playAll(index);
-                                          }
-                                        },
-                                        onMore: () =>
-                                            _showSongOptions(song),
-                                      );
-                                    },
-                                    childCount: _songs.length,
-                                  ),
-                                );
-                              },
+                        // SliverReorderableList хранит состояние drag'а
+                        // сам, а актуальность playing-state обновляется
+                        // ВНУТРИ каждого _ReorderableSongTile (см. ниже).
+                        // Так перетаскивание не сбрасывается, когда
+                        // меняется текущий трек / play/pause.
+                        SliverReorderableList(
+                          itemCount: _songs.length,
+                          onReorder: _onReorder,
+                          itemBuilder: (context, index) {
+                            final song = _songs[index];
+                            return ReorderableDelayedDragStartListener(
+                              key: ValueKey(
+                                'song-${song.id ?? index}',
+                              ),
+                              index: index,
+                              child: _ReorderableSongTile(
+                                song: song,
+                                playerService: widget.playerService,
+                                onTap: () {
+                                  final isCurrent = widget
+                                          .playerService
+                                          .currentTrack
+                                          ?.id ==
+                                      song.id;
+                                  if (isCurrent) {
+                                    widget.playerService.playPause();
+                                  } else {
+                                    _playAll(index);
+                                  }
+                                },
+                                onMore: () =>
+                                    _showSongOptions(song),
+                              ),
                             );
                           },
                         ),
@@ -438,9 +463,6 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 4),
-                    // Имя артиста тапкабельно — ведёт на ArtistPage
-                    // (или пикер, если артистов несколько). Цвет
-                    // primary сигналит «это ссылка».
                     InkWell(
                       onTap: hasArtists ? _goToAlbumArtist : null,
                       borderRadius: BorderRadius.circular(4),
@@ -513,6 +535,28 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
               ),
             ],
           ),
+          // Подсказка о перетаскивании — только если есть что переставлять.
+          if (_songs.length > 1) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Icon(
+                  Icons.touch_app_outlined,
+                  size: 14,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Долгое нажатие на трек — перетащить в нужное место',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -562,5 +606,65 @@ class _AlbumDetailPageState extends State<AlbumDetailPage> {
       return few;
     }
     return many;
+  }
+}
+
+/// Трек в списке альбома с реактивными индикаторами play/pause/current.
+///
+/// Индикаторы обновляются ВНУТРИ этого виджета через
+/// ValueListenableBuilder + StreamBuilder, поэтому
+/// `SliverReorderableList` сверху не перестраивается при play/pause
+/// (иначе drag сбрасывался бы при смене состояния воспроизведения).
+///
+/// ВАЖНО: обёрнут в `Material(color: Colors.transparent)`.
+/// Во время перетаскивания `SliverReorderableList` переносит элемент
+/// в `Overlay` (на уровне MaterialApp) — там уже нет `Scaffold`'а с
+/// его `Material`, и `ListTile` внутри `SongTile` падал бы с
+/// «No Material widget found». Прозрачный Material «переезжает»
+/// вместе с элементом и закрывает эту проблему.
+class _ReorderableSongTile extends StatelessWidget {
+  final Song song;
+  final PlayerService playerService;
+  final VoidCallback onTap;
+  final VoidCallback onMore;
+
+  const _ReorderableSongTile({
+    required this.song,
+    required this.playerService,
+    required this.onTap,
+    required this.onMore,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: ValueListenableBuilder<int>(
+        valueListenable: playerService.currentTrackRevision,
+        builder: (context, _, __) {
+          return StreamBuilder<bool>(
+            stream: playerService.playingStream,
+            initialData: playerService.isPlaying,
+            builder: (context, snapshot) {
+              final isPlaying = snapshot.data ?? false;
+              final isCurrent =
+                  playerService.currentTrack?.id == song.id;
+              return SongTile(
+                song: song,
+                isCurrent: isCurrent,
+                isPlaying: isCurrent && isPlaying,
+                subtitle: song.author ?? 'Неизвестный исполнитель',
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                onTap: onTap,
+                onMore: onMore,
+              );
+            },
+          );
+        },
+      ),
+    );
   }
 }

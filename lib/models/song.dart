@@ -3,7 +3,7 @@ final String tableSongs = 'songs';
 class SongsFields {
   static final List<String> values = [
     id, path, title, author, album, discription, addTime, artworkPath, year,
-    lyrics, releaseDate, albumId,
+    lyrics, releaseDate, albumId, trackNumber,
   ];
 
   static final String id = '_id';
@@ -15,19 +15,16 @@ class SongsFields {
   static final String addTime = 'addTime';
   static final String artworkPath = 'artworkPath';
 
-  /// @Deprecated: используйте [releaseDate]. Оставлено для обратной
-  /// совместимости: в старых БД здесь хранился только год.
+  /// @Deprecated: используйте [releaseDate].
   static final String year = 'year';
 
-  /// Текст песни. null — текста нет.
   static final String lyrics = 'lyrics';
-
-  /// Дата релиза (ISO-8601). null — неизвестна.
   static final String releaseDate = 'release_date';
-
-  /// Внешний ключ на albums._id. null — альбом не привязан к сущности
-  /// (трек из file picker или старый трек до миграции).
   static final String albumId = 'album_id';
+
+  /// Позиция трека внутри альбома (1..N). null — не пронумерован;
+  /// такие треки в списке альбома уходят в конец и сортируются по title.
+  static final String trackNumber = 'track_number';
 }
 
 class Song {
@@ -43,14 +40,14 @@ class Song {
   /// @Deprecated: используйте [releaseDate].
   final int? year;
 
-  /// Текст песни. null — текста нет.
   final String? lyrics;
-
-  /// Дата релиза (день/месяц/год). null — неизвестна.
   final DateTime? releaseDate;
 
   /// FK на albums._id. null — альбом не привязан к сущности.
   final int? albumId;
+
+  /// Позиция трека внутри альбома. null — не пронумерован.
+  final int? trackNumber;
 
   const Song({
     this.id,
@@ -65,6 +62,7 @@ class Song {
     this.lyrics,
     this.releaseDate,
     this.albumId,
+    this.trackNumber,
   });
 
   Song copy({
@@ -85,6 +83,8 @@ class Song {
     bool clearReleaseDate = false,
     int? albumId,
     bool clearAlbumId = false,
+    int? trackNumber,
+    bool clearTrackNumber = false,
   }) => Song(
     id: id ?? this.id,
     path: path ?? this.path,
@@ -99,6 +99,8 @@ class Song {
     releaseDate:
         clearReleaseDate ? null : (releaseDate ?? this.releaseDate),
     albumId: clearAlbumId ? null : (albumId ?? this.albumId),
+    trackNumber:
+        clearTrackNumber ? null : (trackNumber ?? this.trackNumber),
   );
 
   static Song fromJson(Map<String, Object?> json) => Song(
@@ -116,6 +118,7 @@ class Song {
         ? DateTime.parse(json[SongsFields.releaseDate] as String)
         : null,
     albumId: json[SongsFields.albumId] as int?,
+    trackNumber: json[SongsFields.trackNumber] as int?,
   );
 
   Map<String, Object?> toJson() => {
@@ -131,5 +134,6 @@ class Song {
     SongsFields.lyrics: lyrics,
     SongsFields.releaseDate: releaseDate?.toIso8601String(),
     SongsFields.albumId: albumId,
+    SongsFields.trackNumber: trackNumber,
   };
 }
