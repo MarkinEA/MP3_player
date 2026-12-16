@@ -1,0 +1,42 @@
+name: mp3_player
+description: "A new Flutter project."
+
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.8
+
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  just_audio: ^0.10.5
+  just_audio_background: ^0.0.1-beta.17
+  go_router: ^17.1.0
+  path_provider: ^2.1.5
+  file_picker: ^10.3.10
+  sqflite: ^2.4.2
+  path: ^1.9.1
+  on_audio_query: ^2.9.0
+  permission_handler: ^11.3.1
+  flutter_miniplayer: ^1.0.2
+  shared_preferences: ^2.3.2
+  audio_output_device_check: ^0.2.0
+
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+
+  flutter_lints: ^6.0.0
+
+
+flutter:
+
+
+  uses-material-design: true
